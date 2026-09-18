@@ -1,185 +1,343 @@
-#include <iostream>
-#include <string>
+#include <Arduino.h>
+#include <WiFi.h>
+#include <ArduinoOTA.h>
+#include <WebServer.h>
+#include <Wire.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
+#include ".env"
+
+#include "../lib/Motion/Motors.h"
+#include "../lib/Motion/Encoders.h"
 #include "../lib/Hardware/Mouse.h"
-#include "../lib/Algorithm/FloodFill.h"
-#include "../lib/Algorithm/MazeMap.h"
 
-int x = 0;
-int y = 0;
-int heading = 0; // 0 = North, 1 = East, 2 = South, 3 = West
+const int MPU_ADDR = 0x68;
 
-// Helper function to print directions easily
-std::string getHeadingName(int h) {
-    if (h == 0) return "NORTH";
-    if (h == 1) return "EAST";
-    if (h == 2) return "SOUTH";
-    if (h == 3) return "WEST";
-    return "UNKNOWN";
-}
+// Define these macros in the ignored local src/.env header.
+const char* WIFI_SSID = WIFI_SSID_BODIMA;
+const char* WIFI_PASSWORD = WIFI_PASSWORD_BODIMA;
+const char* OTA_HOSTNAME = "micromouse-s3";
+const char* OTA_PASSWORD = OTA_PASSWORD_LOCAL;
 
-// Calculates how bad a turn is (0 = Straight, 1 = Left/Right, 2 = U-Turn)
-int getTurnPenalty(int currentHeading, int targetHeading) {
-    int turn = (targetHeading - currentHeading + 4) % 4;
-    if (turn == 0) return 0; // Going straight is best
-    if (turn == 1 || turn == 3) return 1; // Left or Right turns are okay
-    return 2; // U-Turns are the absolute worst
-}
+// GLOBALS EXPOSED TO MOUSE.CPP
+volatile long encoderTicksLeft = 0;
+volatile long encoderTicksRight = 0;
+float currentAngleZ = 0.0; 
+bool mazeActive = false;
+volatile bool gyroTestRequested = false;
+volatile bool encoderZeroRequested = false;
+float targetVelocityLeft = 0.0, targetVelocityRight = 0.0;
 
-void updateMapWalls(MazeMap* maze) {
-  MazeCell* current = maze->getCell(x, y);
-  current->visited = true;
+// LOCAL GLOBALS
+float Kp = 0.4, Ki = 0.09, Kd = 0.0;
+float currentVelocityLeft = 0.0, currentVelocityRight = 0.0;
+long prevTicksLeft = 0, prevTicksRight = 0;
+unsigned long prevTime = 0, lastIRStreamTime = 0;
+float integralLeft = 0, integralRight = 0;
+float prevErrorLeft = 0, prevErrorRight = 0;
+float gyroZ_offset = 0.0;
+int16_t gyroRawZ = 0;
+float gyroRateZ = 0.0;
+float lastSideCorrection = 0.0;
 
-  std::cerr << "====================================" << std::endl;
-  std::cerr << "[STATE] Arrived at Cell (" << x << ", " << y << ") facing " << getHeadingName(heading) << std::endl;
+BLECharacteristic* pTxCharacteristic;
+BLEServer* bleServer = nullptr;
+bool deviceConnected = false;
+unsigned long lastBleAdvertiseTime = 0;
 
-  bool front = Mouse::wallFront();
-  bool right = Mouse::wallRight();
-  bool left  = Mouse::wallLeft();
-
-  std::cerr << "[SENSOR] Hardware Reading -> Front: " << front << " | Right: " << right << " | Left: " << left << std::endl;
-
-  // NEW: A smart helper to draw walls on BOTH sides of the barrier
-  auto setWall = [&](int cx, int cy, int dir) {
-    if (dir == 0) { // North
-        maze->getCell(cx, cy)->wallNorth = true;
-        if (cy < 15) maze->getCell(cx, cy + 1)->wallSouth = true;
-    } else if (dir == 1) { // East
-        maze->getCell(cx, cy)->wallEast = true;
-        if (cx < 15) maze->getCell(cx + 1, cy)->wallWest = true;
-    } else if (dir == 2) { // South
-        maze->getCell(cx, cy)->wallSouth = true;
-        if (cy > 0) maze->getCell(cx, cy - 1)->wallNorth = true;
-    } else if (dir == 3) { // West
-        maze->getCell(cx, cy)->wallWest = true;
-        if (cx > 0) maze->getCell(cx - 1, cy)->wallEast = true;
-    }
-  };
-
-  // Apply the symmetric walls based on our heading
-  if (heading == 0) { // Facing North
-    if (front) setWall(x, y, 0);
-    if (right) setWall(x, y, 1);
-    if (left)  setWall(x, y, 3);
-  } else if (heading == 1) { // Facing East
-    if (front) setWall(x, y, 1);
-    if (right) setWall(x, y, 2);
-    if (left)  setWall(x, y, 0);
-  } else if (heading == 2) { // Facing South
-    if (front) setWall(x, y, 2);
-    if (right) setWall(x, y, 3);
-    if (left)  setWall(x, y, 1);
-  } else if (heading == 3) { // Facing West
-    if (front) setWall(x, y, 3);
-    if (right) setWall(x, y, 0);
-    if (left)  setWall(x, y, 2);
+void startBleAdvertising() {
+  if (bleServer == nullptr || deviceConnected) {
+    return;
   }
-  
-  std::cerr << "[MEMORY] Saved Map Walls -> N:" << current->wallNorth << " E:" << current->wallEast 
-            << " S:" << current->wallSouth << " W:" << current->wallWest << std::endl;
+
+  bleServer->getAdvertising()->start();
+  lastBleAdvertiseTime = millis();
+  Serial.println("BLE: advertising Micromouse_BLE");
 }
 
-void driveToHeading(int targetHeading) {
-  std::cerr << "[ACTION] Executing move. Target heading is " << getHeadingName(targetHeading) << std::endl;
-  
-  int turn = (targetHeading - heading + 4) % 4;
+void zeroEncoderCounts() {
+  noInterrupts();
+  encoderTicksLeft = 0;
+  encoderTicksRight = 0;
+  prevTicksLeft = 0;
+  prevTicksRight = 0;
+  interrupts();
+}
 
-  if (turn == 1) {
-    std::cerr << "   -> Turning RIGHT 90 degrees" << std::endl;
-    Mouse::turnRight();
-  } else if (turn == 2) {
-    std::cerr << "   -> Turning RIGHT 180 degrees (U-Turn)" << std::endl;
-    Mouse::turnRight();
-    Mouse::turnRight(); 
-  } else if (turn == 3) {
-    std::cerr << "   -> Turning LEFT 90 degrees" << std::endl;
-    Mouse::turnLeft();
-  } else {
-    std::cerr << "   -> No turn needed (Going Straight)" << std::endl;
+void beginWiFiOTA() {
+  WiFi.mode(WIFI_STA);
+  WiFi.setHostname(OTA_HOSTNAME);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  const unsigned long startTime = millis();
+  while (WiFi.status() != WL_CONNECTED &&
+         millis() - startTime < 10000UL) {
+    delay(100);
   }
-  
-  std::cerr << "   -> Moving FORWARD one cell" << std::endl;
-  Mouse::moveForward();
-  heading = targetHeading; 
 
-  if (heading == 0) y++;
-  else if (heading == 1) x++;
-  else if (heading == 2) y--;
-  else if (heading == 3) x--;
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("WiFi: connection failed; OTA disabled");
+    return;
+  }
+
+  Serial.print("WiFi: connected, IP: ");
+  Serial.println(WiFi.localIP());
+  ArduinoOTA.setHostname(OTA_HOSTNAME);
+  ArduinoOTA.setPassword(OTA_PASSWORD);
+  ArduinoOTA.onStart([]() {
+    // Stop the robot before replacing the running firmware.
+    mazeActive = false;
+    gyroTestRequested = false;
+    targetVelocityLeft = 0.0f;
+    targetVelocityRight = 0.0f;
+    Motors::setSpeeds(0, 0);
+  });
+  ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
+    (void)progress;
+    (void)total;
+  });
+  ArduinoOTA.begin();
+  Serial.print("OTA: ready at ");
+  Serial.println(OTA_HOSTNAME);
 }
 
-int main() {
-  std::cerr << "--- Micromouse AI Booted ---" << std::endl;
+bool readGyroZ(int16_t& rawZ) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x47); // MPU6050 GYRO_ZOUT_H
+  if (Wire.endTransmission(false) != 0) {
+    return false;
+  }
 
-  MazeMap* myMaze = new MazeMap(16);
-  FloodFill* solver = new FloodFill(myMaze);
+  if (Wire.requestFrom((uint8_t)MPU_ADDR, (size_t)2, true) != 2) {
+    return false;
+  }
 
-  while (true) {
-    // 1. Look at walls
-    updateMapWalls(myMaze);
+  const uint8_t highByte = Wire.read();
+  const uint8_t lowByte = Wire.read();
+  rawZ = static_cast<int16_t>((static_cast<uint16_t>(highByte) << 8) | lowByte);
+  return true;
+}
 
-    // 2. Flood Fill
-    std::cerr << "[CALC] Flooding maze to recalculate distances..." << std::endl;
-    solver->calculateDistances();
+// HARDWARE INTERRUPTS
+void IRAM_ATTR leftEncoderISR() {
+  if (digitalRead(48) == digitalRead(47)) { encoderTicksLeft++; } else { encoderTicksLeft--; }
+}
+void IRAM_ATTR rightEncoderISR() {
+  if (digitalRead(18) == digitalRead(21)) { encoderTicksRight++; } else { encoderTicksRight--; }
+}
 
-    MazeCell* current = myMaze->getCell(x, y);
-    std::cerr << "[CALC] Current cell distance to center is: " << current->distance << std::endl;
+// PID KINEMATICS ENGINE
+void runCoreKinematics() {
+  ArduinoOTA.handle();
+  unsigned long currentTime = micros();
+  
+  if (currentTime - prevTime >= 20000) { 
+    float dt = (currentTime - prevTime) / 1000000.0;
+    prevTime = currentTime;
 
-    if (current->distance == 0) {
-        std::cerr << "\n[SUCCESS] GOAL REACHED! Waiting for fast run." << std::endl;
-        break; 
+    if (readGyroZ(gyroRawZ)) {
+      gyroRateZ = (gyroRawZ - gyroZ_offset) / 131.0f;
+      currentAngleZ += gyroRateZ * dt;
     }
 
-    // 3. Find lowest neighbor
-    int minDistance = 999;
-    int bestHeading = heading; 
+    long tempTicksLeft = encoderTicksLeft;
+    long tempTicksRight = encoderTicksRight;
+    currentVelocityLeft = (tempTicksLeft - prevTicksLeft) / dt;
+    currentVelocityRight = (tempTicksRight - prevTicksRight) / dt;
+    prevTicksLeft = tempTicksLeft;
+    prevTicksRight = tempTicksRight;
 
-    std::cerr << "[EVAL] Checking neighbors:" << std::endl;
+    float errorLeft = targetVelocityLeft - currentVelocityLeft;
+    float errorRight = targetVelocityRight - currentVelocityRight;
 
-    // Smart evaluator that breaks ties by avoiding U-Turns
-    auto evaluateNeighbor = [&](int testHeading, int d) {
-      if (d < minDistance) { 
-        minDistance = d; 
-        bestHeading = testHeading; 
-      } else if (d == minDistance) {
-        // Tie-breaker triggered! Check which move requires less turning.
-        int currentPenalty = getTurnPenalty(heading, bestHeading);
-        int newPenalty = getTurnPenalty(heading, testHeading);
-        
-        if (newPenalty < currentPenalty) {
-           bestHeading = testHeading;
-        }
+    integralLeft = constrain(integralLeft + (errorLeft * dt), -1000, 1000);
+    integralRight = constrain(integralRight + (errorRight * dt), -1000, 1000);
+
+    float outputLeft = (Kp * errorLeft) + (Ki * integralLeft) + (Kd * (errorLeft - prevErrorLeft) / dt);
+    float outputRight = (Kp * errorRight) + (Ki * integralRight) + (Kd * (errorRight - prevErrorRight) / dt);
+    
+    prevErrorLeft = errorLeft;
+    prevErrorRight = errorRight;
+
+    Motors::setSpeeds((int)outputLeft, (int)outputRight);
+  }
+
+  // CONTINUOUS BLE IR STREAM
+  if (millis() - lastIRStreamTime >= 500 && deviceConnected) { 
+    lastIRStreamTime = millis();
+    Mouse::updateIR(); 
+    
+    String msg = "IR | L90:" + String(Mouse::ir_L90) +
+                 " LF:" + String(Mouse::ir_LF) +
+                 " RF:" + String(Mouse::ir_RF) +
+                 " R90:" + String(Mouse::ir_R90) +
+                 " | WALL L:" + String(Mouse::wallLeft() ? 1 : 0) +
+                 " F:" + String(Mouse::wallFront() ? 1 : 0) +
+                 " R:" + String(Mouse::wallRight() ? 1 : 0) +
+                 " | GYRO_ANGLE:" + String(currentAngleZ, 2) +
+                 " RATE:" + String(gyroRateZ, 2) +
+                 " RAW:" + String(gyroRawZ) +
+                 " | ENC L:" + String(encoderTicksLeft) +
+                 " R:" + String(encoderTicksRight)  +
+                 " SIDE_CORR:" + String(lastSideCorrection, 2)+ "\n";
+
+    pTxCharacteristic->setValue(msg.c_str());
+    pTxCharacteristic->notify();
+  }
+}
+
+void resetMotionController() {
+  integralLeft = 0.0f;
+  integralRight = 0.0f;
+  prevErrorLeft = 0.0f;
+  prevErrorRight = 0.0f;
+  prevTicksLeft = encoderTicksLeft;
+  prevTicksRight = encoderTicksRight;
+  currentVelocityLeft = 0.0f;
+  currentVelocityRight = 0.0f;
+}
+
+// MAZE SOLVER ALGORITHM
+void solveMaze() {
+  Mouse::updateIR(); // Refresh sensors
+  
+  if (!Mouse::wallLeft()) {
+    if (deviceConnected) { pTxCharacteristic->setValue("DECISION: TURN LEFT\n"); pTxCharacteristic->notify(); }
+    Mouse::turn(-90.0);
+    Mouse::driveOneCell();
+  } 
+  else if (!Mouse::wallFront()) {
+    if (deviceConnected) { pTxCharacteristic->setValue("DECISION: DRIVE STRAIGHT\n"); pTxCharacteristic->notify(); }
+    Mouse::driveOneCell();
+  } 
+  else if (!Mouse::wallRight()) {
+    if (deviceConnected) { pTxCharacteristic->setValue("DECISION: TURN RIGHT\n"); pTxCharacteristic->notify(); }
+    Mouse::turn(90.0);
+    Mouse::driveOneCell();
+  } 
+  else {
+    if (deviceConnected) { pTxCharacteristic->setValue("DECISION: U-TURN\n"); pTxCharacteristic->notify(); }
+    Mouse::turn(180.0);
+    Mouse::driveOneCell();
+  }
+}
+
+// BLE CONFIGURATION
+class MyServerCallbacks: public BLEServerCallbacks {
+  void onConnect(BLEServer* pServer) {
+    deviceConnected = true;
+    Serial.println("BLE: client connected");
+  }
+  void onDisconnect(BLEServer* pServer) {
+    deviceConnected = false;
+    mazeActive = false;
+    gyroTestRequested = false;
+    encoderZeroRequested = false;
+    targetVelocityLeft = 0.0f;
+    targetVelocityRight = 0.0f;
+    Motors::setSpeeds(0, 0);
+    startBleAdvertising();
+  }
+};
+
+class MyCallbacks: public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *pCharacteristic) {
+    String rxValue = pCharacteristic->getValue().c_str();
+    if (rxValue.length() > 0) {
+      char cmd = rxValue[0];
+      if (cmd == 'S' || cmd == 's') { mazeActive = true; } 
+      else if (cmd == 'G' || cmd == 'g') {
+        gyroTestRequested = true;
+        mazeActive = true;
       }
-    };
+      else if (cmd == 'C' || cmd == 'c') {
+        encoderZeroRequested = true;
+      }
+      else if (cmd == 'H' || cmd == 'h') { 
+        mazeActive = false; 
+        gyroTestRequested = false;
+        targetVelocityLeft = 0; 
+        targetVelocityRight = 0; 
+      }
+    }
+  }
+};
 
-    // Check North
-    if (!current->wallNorth && y < 15) {
-      int d = myMaze->getCell(x, y + 1)->distance;
-      std::cerr << "   -> North distance: " << d << std::endl;
-      evaluateNeighbor(0, d);
-    }
-    // Check East
-    if (!current->wallEast && x < 15) {
-      int d = myMaze->getCell(x + 1, y)->distance;
-      std::cerr << "   -> East distance:  " << d << std::endl;
-      evaluateNeighbor(1, d);
-    }
-    // Check South
-    if (!current->wallSouth && y > 0) {
-      int d = myMaze->getCell(x, y - 1)->distance;
-      std::cerr << "   -> South distance: " << d << std::endl;
-      evaluateNeighbor(2, d);
-    }
-    // Check West
-    if (!current->wallWest && x > 0) {
-      int d = myMaze->getCell(x - 1, y)->distance;
-      std::cerr << "   -> West distance:  " << d << std::endl;
-      evaluateNeighbor(3, d);
-    }
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
 
-    std::cerr << "[DECISION] Lowest distance is " << minDistance << ". Choosing heading: " << getHeadingName(bestHeading) << std::endl;
-    // 4. Drive
-    driveToHeading(bestHeading);
+  Mouse::begin();
+  Motors::begin();
+  Encoders::begin(); 
+
+  // Initialize Raw Gyro (WITH INT16_T CALIBRATION FIX)
+  Wire.begin(9, 8); 
+  Wire.beginTransmission(MPU_ADDR); Wire.write(0x6B); Wire.write(0x00); Wire.endTransmission();
+  
+  long totalZ = 0;
+  int validSamples = 0;
+  for (int i = 0; i < 400; i++) {
+    int16_t tempZ = 0;
+    if (readGyroZ(tempZ)) {
+      totalZ += tempZ;
+      validSamples++;
+    }
+    delay(5);
+  }
+  if (validSamples > 0) {
+    gyroZ_offset = static_cast<float>(totalZ) / validSamples;
   }
 
-  return 0;
+  // Initialize BLE
+  BLEDevice::init("Micromouse_BLE");
+  bleServer = BLEDevice::createServer();
+  BLEServer *pServer = bleServer;
+  pServer->setCallbacks(new MyServerCallbacks());
+  BLEService *pService = pServer->createService("6E400001-B5A3-F393-E0A9-E50E24DCCA9E");
+  pTxCharacteristic = pService->createCharacteristic("6E400003-B5A3-F393-E0A9-E50E24DCCA9E", BLECharacteristic::PROPERTY_NOTIFY);
+  pTxCharacteristic->addDescriptor(new BLE2902());
+  BLECharacteristic * pRxCharacteristic = pService->createCharacteristic("6E400002-B5A3-F393-E0A9-E50E24DCCA9E", BLECharacteristic::PROPERTY_WRITE);
+  pRxCharacteristic->setCallbacks(new MyCallbacks());
+  pService->start();
+  startBleAdvertising();
+
+  beginWiFiOTA();
+  prevTime = micros();
+}
+
+void loop() {
+  ArduinoOTA.handle();
+
+  if (!deviceConnected && millis() - lastBleAdvertiseTime >= 3000UL) {
+    startBleAdvertising();
+  }
+
+  if (encoderZeroRequested) {
+    encoderZeroRequested = false;
+    mazeActive = false;
+    gyroTestRequested = false;
+    targetVelocityLeft = 0;
+    targetVelocityRight = 0;
+    Motors::setSpeeds(0, 0);
+    zeroEncoderCounts();
+    if (deviceConnected) {
+      pTxCharacteristic->setValue("ENCODERS: ZEROED\n");
+      pTxCharacteristic->notify();
+    }
+  } else if (gyroTestRequested) {
+    gyroTestRequested = false;
+    if (deviceConnected) {
+      pTxCharacteristic->setValue("TEST: GYRO-ONLY DRIVE\n");
+      pTxCharacteristic->notify();
+    }
+    Mouse::driveOneCell();
+    mazeActive = false;
+  } else if (mazeActive) {
+    solveMaze();
+  } else {
+    runCoreKinematics(); 
+  }
 }

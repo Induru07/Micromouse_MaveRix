@@ -1,13 +1,21 @@
-// lib/Hardware/Mouse.h
 #pragma once
+#include <Arduino.h>
 
 class Mouse {
-  public:
-    static bool wallFront();
+public:
+    // Expose the IR readings so main.cpp can send them via BLE
+    static int ir_R90;
+    static int ir_RF;
+    static int ir_LF;
+    static int ir_L90;
+
+    static void begin();
+    static void updateIR();
+    
     static bool wallRight();
     static bool wallLeft();
-    
-    static void moveForward();
-    static void turnRight();
-    static void turnLeft();
+    static bool wallFront();
+
+    static void turn(float degreesToTurn);
+    static void driveOneCell();
 };
