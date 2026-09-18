@@ -1,0 +1,12 @@
+{
+    "chat.tools.terminal.autoApprove": {
+        "/^~/\\.platformio/penv/bin/pio run -e esp32s3$/": {
+            "approve": true,
+            "matchCommandLine": true
+        },
+        "/^git --no-pager diff --check && git add \\.gitignore platformio\\.ini src/main\\.cpp lib/Hardware/Mouse\\.cpp README\\.md docs src/\\.env\\.example && git --no-pager status --short$/": {
+            "approve": true,
+            "matchCommandLine": true
+        }
+    }
+}

@@ -9,8 +9,9 @@ class FloodFill {
   public:
     // Constructor requires the map pointer
     FloodFill(MazeMap* sharedMap);
-    
+
     void calculateDistances();
+    bool chooseNextCell(int currentX, int currentY, int& nextX, int& nextY);
 };
 
 struct Coordinate {

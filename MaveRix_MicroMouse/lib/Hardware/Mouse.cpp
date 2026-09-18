@@ -31,7 +31,7 @@ const int EMERGENCY_LF = 3400;
 const int EMERGENCY_RF = 3500;
 
 const float TICKS_PER_MM = 1.863;  //original 1.863
-const float CELL_DISTANCE_MM = 195.0;
+const float CELL_DISTANCE_MM = 180.0;
 const long TICKS_PER_CELL = CELL_DISTANCE_MM * TICKS_PER_MM;
 
 // Side-wall centering is enabled only when both side walls are present.
@@ -39,13 +39,38 @@ const long TICKS_PER_CELL = CELL_DISTANCE_MM * TICKS_PER_MM;
 const float LEFT_CENTER_TARGET = 480.0f;
 const float RIGHT_CENTER_TARGET = 2600.0f;
 const float SIDE_KP = 12.0f;
-const float TURN_OUTER_VELOCITY = 200.0f;
 const float TURN_INNER_VELOCITY = 5.0f;
-const float TURN_SLOW_OUTER_VELOCITY = 80.0f;
 const float TURN_SLOW_INNER_VELOCITY = 0.0f;
 const float TURN_BRAKE_ANGLE = 6.0f;
 const float TURN_STOP_TOLERANCE = 2.0f;
 const float TURN_ANGLE_COMPENSATION = 0.0f;
+
+struct SpeedProfile {
+    float straight;
+    float turnOuter;
+    float turnSlowOuter;
+};
+
+const SpeedProfile SPEED_PROFILES[] = {
+    {205.0f, 255.0f, 120.0f},
+    {225.0f, 270.0f, 130.0f},
+    {245.0f, 285.0f, 140.0f},
+    {265.0f, 300.0f, 150.0f}
+};
+
+uint8_t selectedSpeedLevel = 3;
+
+bool Mouse::setSpeedLevel(uint8_t level) {
+    if (level < 1 || level > 4) {
+        return false;
+    }
+    selectedSpeedLevel = level;
+    return true;
+}
+
+uint8_t Mouse::speedLevel() {
+    return selectedSpeedLevel;
+}
 
 void Mouse::begin() {
     // Power Emitters (Start OFF)
@@ -98,17 +123,20 @@ bool Mouse::wallRight() { return (ir_R90 > THRESH_R90 ); }
 bool Mouse::wallLeft()  { return (ir_L90 > THRESH_L90 );  }
 bool Mouse::wallFront() { return (ir_LF > THRESH_LF) || (ir_RF > THRESH_RF); }
 
-void Mouse::driveOneCell() {
+bool Mouse::driveDistanceMm(float distanceMm) {
     long startTicksLeft = encoderTicksLeft;
     long startTicksRight = encoderTicksRight;
     float startHeading = currentAngleZ;
+    const long targetTicks = max(1L, static_cast<long>(distanceMm * TICKS_PER_MM));
+    bool completed = false;
     resetMotionController();
     
     while (true) {
         const long leftDistance = abs(encoderTicksLeft - startTicksLeft);
         const long rightDistance = abs(encoderTicksRight - startTicksRight);
         const long averageDistance = (leftDistance + rightDistance) / 2;
-        if (averageDistance >= TICKS_PER_CELL) {
+        if (averageDistance >= targetTicks) {
+            completed = true;
             break;
         }
 
@@ -157,8 +185,9 @@ void Mouse::driveOneCell() {
         lastSideCorrection = sideCorrection;
 
         const float totalCorrection = gyroCorrection + sideCorrection;
-        targetVelocityLeft = 150.0f + totalCorrection;
-        targetVelocityRight = 150.0f - totalCorrection;
+        const SpeedProfile& profile = SPEED_PROFILES[selectedSpeedLevel - 1];
+        targetVelocityLeft = profile.straight + totalCorrection;
+        targetVelocityRight = profile.straight - totalCorrection;
 
         runCoreKinematics();
         delay(2);
@@ -169,6 +198,11 @@ void Mouse::driveOneCell() {
     Motors::setSpeeds(0, 0);
     resetMotionController();
     delay(100);
+    return completed;
+}
+
+bool Mouse::driveOneCell() {
+    return driveDistanceMm(CELL_DISTANCE_MM);
 }
 
 void Mouse::turn(float degreesToTurn) {
@@ -185,9 +219,9 @@ void Mouse::turn(float degreesToTurn) {
     // travels faster while the inner wheel continues slowly forward.
     if (degreesToTurn < 0.0f) {
         targetVelocityLeft = TURN_INNER_VELOCITY;
-        targetVelocityRight = TURN_OUTER_VELOCITY;
+        targetVelocityRight = SPEED_PROFILES[selectedSpeedLevel - 1].turnOuter;
     } else {
-        targetVelocityLeft = TURN_OUTER_VELOCITY;
+        targetVelocityLeft = SPEED_PROFILES[selectedSpeedLevel - 1].turnOuter;
         targetVelocityRight = TURN_INNER_VELOCITY;
     }
 
@@ -206,9 +240,9 @@ void Mouse::turn(float degreesToTurn) {
         if (remainingAngle <= TURN_BRAKE_ANGLE) {
             if (degreesToTurn < 0.0f) {
                 targetVelocityLeft = TURN_SLOW_INNER_VELOCITY;
-                targetVelocityRight = TURN_SLOW_OUTER_VELOCITY;
+                targetVelocityRight = SPEED_PROFILES[selectedSpeedLevel - 1].turnSlowOuter;
             } else {
-                targetVelocityLeft = TURN_SLOW_OUTER_VELOCITY;
+                targetVelocityLeft = SPEED_PROFILES[selectedSpeedLevel - 1].turnSlowOuter;
                 targetVelocityRight = TURN_SLOW_INNER_VELOCITY;
             }
         }

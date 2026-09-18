@@ -17,5 +17,8 @@ public:
     static bool wallFront();
 
     static void turn(float degreesToTurn);
-    static void driveOneCell();
+    static bool driveDistanceMm(float distanceMm);
+    static bool driveOneCell();
+    static bool setSpeedLevel(uint8_t level);
+    static uint8_t speedLevel();
 };
